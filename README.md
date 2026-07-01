@@ -104,6 +104,7 @@ You can specify a particular environment with the ```--env <environment>``` flag
 
 - `playwright`: Runs the browser locally using Playwright.
 - `browserbase`: Connects to a Browserbase instance.
+- `webfuse`: Drives a live [Webfuse](https://webfuse.com) Session through its Session MCP Server.
 
 **Local Playwright**
 
@@ -127,6 +128,24 @@ Runs the agent using Browserbase as the browser backend. Ensure the proper Brows
 python main.py --query="Go to Google and type 'Hello World' into the search bar" --env="browserbase"
 ```
 
+**Webfuse**
+
+Runs the agent against a live Webfuse Session via the [Session MCP Server](https://webfuse.com/docs/docs/5-automation/7-session-mcp-server), which exposes Webfuse's vision-based Automation API (coordinate clicks/typing + screenshots). Unlike Browserbase, Webfuse is not a CDP endpoint, so this environment talks to the Automation API over MCP rather than through Playwright.
+
+Prerequisites (one-time, in Webfuse Studio): create a Space, install the **Automation** app on it, and generate a **Space Automation API key** (prefixed `ak_`).
+
+The reliable path is to open a Session in your browser and pass its ID:
+
+```bash
+python main.py --query="Go to Google and type 'Hello World' into the search bar" --env="webfuse"
+```
+
+Set `WEBFUSE_AUTOMATION_KEY` and `WEBFUSE_SESSION_ID` (the path segment after the hostname in the session URL). If your domain is not `webfuse.com`, also set `WEBFUSE_MCP_URL` (e.g. `https://session-mcp.<your-domain>/mcp`).
+
+Alternatively, let the provider start/stop a session for you by setting `WEBFUSE_REST_API_KEY` + `WEBFUSE_SPACE_SLUG` (and `WEBFUSE_SPACE_ID` so it can be ended) instead of `WEBFUSE_SESSION_ID`.
+
+> Note: the Session MCP Server executes on the active tab's owner, and does not expose press-and-hold primitives, so `drag_and_drop` and `mouse_down`/`mouse_up`/`key_down`/`key_up` are best-effort only.
+
 **Available Models:**
 
 You can choose the model to use by specifying the ```--model <model name>``` flag. Available options on Gemini Developer API and Vertex AI Client:
@@ -144,7 +163,7 @@ The `main.py` script is the command-line interface (CLI) for running the browser
 | Argument | Description | Required | Default | Supported Environment(s) |
 |-|-|-|-|-|
 | `--query` | The natural language query for the browser agent to execute. | Yes | N/A | All |
-| `--env` | The computer use environment to use. Must be one of the following: `playwright`, or `browserbase` | No | N/A | All |
+| `--env` | The computer use environment to use. Must be one of the following: `playwright`, `browserbase`, or `webfuse` | No | N/A | All |
 | `--initial_url` | The initial URL to load when the browser starts. | No | https://www.google.com | All |
 | `--highlight_mouse` | If specified, the agent will attempt to highlight the mouse cursor's position in the screenshots. This is useful for visual debugging. | No | False (not highlighted) | `playwright` |
 | `--model` | The model to use. See the "Available Models" section for more information. | No | `gemini-3.5-flash` | All |
@@ -156,6 +175,13 @@ The `main.py` script is the command-line interface (CLI) for running the browser
 | GEMINI_API_KEY | Your API key for the Gemini model. | Yes |
 | BROWSERBASE_API_KEY | Your API key for Browserbase. | Yes (when using the browserbase environment) |
 | BROWSERBASE_PROJECT_ID | Your Project ID for Browserbase. | Yes (when using the browserbase environment) |
+| WEBFUSE_AUTOMATION_KEY | Space Automation API key (`ak_`) used as the Session MCP Server bearer token. | Yes (when using the webfuse environment) |
+| WEBFUSE_MCP_URL | Session MCP Server endpoint. | No (defaults to `https://session-mcp.webfuse.com/mcp`) |
+| WEBFUSE_SESSION_ID | ID of an existing running session to control. If set, no session is created or ended for you. | Yes, unless creating a session via the REST variables below |
+| WEBFUSE_REST_API_KEY | REST/Company key (`rk_`/`ck_`) used to start/end a session. | Only when auto-creating a session |
+| WEBFUSE_SPACE_SLUG | Space slug used to start a session. | Only when auto-creating a session |
+| WEBFUSE_SPACE_ID | Numeric Space ID, needed to end an auto-created session. | No (session is left running if unset) |
+| WEBFUSE_API_BASE | Base URL of your Webfuse deployment for REST calls. | No (defaults to `https://webfuse.com`) |
 
 ## Known Issues
 
