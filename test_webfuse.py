@@ -109,16 +109,32 @@ class TestWebfuseComputer(unittest.TestCase):
             self.computer._tool.call_args_list[0].kwargs,
             {"target": "[5,6]", "text": "hi", "options": {"overwrite": True, "followFocus": True}},
         )
+        # Enter is pressed at the same coordinate, not via an (unsupported) :focus.
         self.assertEqual(
             self.computer._tool.call_args_list[1].kwargs,
-            {"target": ":focus", "key": "Enter"},
+            {"target": "[5,6]", "key": "Enter"},
         )
 
-    def test_type_text_appends_without_overwrite(self):
+    def test_type_text_targets_body_when_nothing_clicked(self):
         self.computer.type_text("hello", press_enter=False)
         self.computer._tool.assert_called_once_with(
-            "act_type", target=":focus", text="hello",
+            "act_type", target="body", text="hello",
             options={"overwrite": False, "followFocus": True},
+        )
+
+    def test_type_text_targets_last_clicked_point(self):
+        # The model clicks a field, then issues a coordinate-free type.
+        self.computer.click_at(12, 34)
+        self.computer._tool.reset_mock()
+        self.computer.type_text("hello", press_enter=True)
+        self.assertEqual(
+            self.computer._tool.call_args_list[0].kwargs,
+            {"target": "[12,34]", "text": "hello",
+             "options": {"overwrite": False, "followFocus": True}},
+        )
+        self.assertEqual(
+            self.computer._tool.call_args_list[1].kwargs,
+            {"target": "[12,34]", "key": "Enter"},
         )
 
     # -- keyboard ------------------------------------------------------------
@@ -126,7 +142,7 @@ class TestWebfuseComputer(unittest.TestCase):
     def test_key_combination_with_modifier(self):
         self.computer.key_combination(["control", "a"])
         self.computer._tool.assert_called_once_with(
-            "act_keyPress", target=":focus", key="a", options={"ctrlKey": True}
+            "act_keyPress", target="body", key="a", options={"ctrlKey": True}
         )
 
     def test_modifier_only_combination_is_noop(self):

@@ -154,6 +154,12 @@ class WebfuseComputer(Computer):
         self._connected_at = 0.0
         self._created_session = False
 
+        # Last pointer coordinate. The Session MCP Server can't resolve the
+        # ':focus' pseudo-selector, so coordinate-free actions (type_text,
+        # press_key, Enter after typing) target the most recently used point
+        # instead — the element the model just clicked/typed into.
+        self._last_pointer: Optional[tuple[int, int]] = None
+
         # Client-side history stack powering go_back / go_forward, since the
         # Session MCP Server exposes navigate() but no history navigation.
         self._history: list[str] = []
@@ -184,6 +190,10 @@ class WebfuseComputer(Computer):
             color="green",
             attrs=["bold"],
         )
+
+        # A freshly created session needs a moment before its virtual tab is
+        # active; tool calls fail with "no active tab" until then.
+        self._wait_until_ready()
 
         # Establish the real, dynamic screen size up front via the custom MCP
         # tool, rather than trusting the size passed to the constructor.
@@ -244,6 +254,41 @@ class WebfuseComputer(Computer):
             )
         except Exception as e:
             termcolor.cprint(f"Failed to end session: {e}", color="yellow")
+
+    def _wait_until_ready(self, timeout: float = 30.0):
+        """Block until the session has an active tab that can accept tool calls.
+
+        A just-created session spins up its virtual tab asynchronously; until it
+        is ready, tool calls fail with "no active tab" / "session not ready".
+        Poll a cheap tool (pageInfo) until it succeeds. For a session that is
+        already live (e.g. one opened in a browser and passed in), the first
+        poll succeeds immediately.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self._tool("pageInfo")
+                return
+            except RuntimeError as e:
+                message = str(e).lower()
+                transient = (
+                    "no active tab" in message
+                    or "not ready" in message
+                    or "session not found" in message
+                )
+                if transient and time.monotonic() < deadline:
+                    time.sleep(1.0)
+                    continue
+                if transient:
+                    raise RuntimeError(
+                        f"Webfuse session {self._session_id} has no active tab "
+                        f"after {timeout:.0f}s. The Session MCP Server acts on "
+                        "the active tab's owner, so the session needs an open "
+                        "tab: either open the session in a browser and pass its "
+                        "WEBFUSE_SESSION_ID / --session_id, or configure a Start "
+                        "Page on the Space so a tab opens automatically."
+                    ) from e
+                raise
 
     # -- MCP plumbing --------------------------------------------------------
 
@@ -359,6 +404,12 @@ class WebfuseComputer(Computer):
         # The model normalizes coordinates against the image it is shown, so the
         # screenshot's own pixel dimensions are the authoritative screen size
         # for denormalization. Keep _last_size reconciled to it every frame.
+        if image.size != self._last_size:
+            termcolor.cprint(
+                f"[webfuse] screenshot size changed: {self._last_size} -> "
+                f"{image.size} (format={image.format}, mode={image.mode})",
+                color="cyan",
+            )
         self._last_size = image.size
         if image.mode not in ("RGB", "RGBA"):
             image = image.convert("RGB")
@@ -468,31 +519,47 @@ class WebfuseComputer(Computer):
     def _point(x: int, y: int) -> str:
         return f"[{x},{y}]"
 
+    def _point_at(self, x: int, y: int) -> str:
+        """Record the pointer position and return it as a target string."""
+        self._last_pointer = (x, y)
+        return self._point(x, y)
+
+    def _focus_target(self) -> str:
+        """Target for coordinate-free keyboard/typing actions.
+
+        The Session MCP Server can't resolve ':focus', so fall back to the last
+        pointer position (the element the model just interacted with), or 'body'
+        if nothing has been clicked yet.
+        """
+        if self._last_pointer is not None:
+            return self._point(*self._last_pointer)
+        return "body"
+
     def click_at(self, x: int, y: int) -> EnvState:
-        self._tool("act_click", target=self._point(x, y))
+        self._tool("act_click", target=self._point_at(x, y))
         return self.current_state()
 
     def double_click_at(self, x: int, y: int) -> EnvState:
         # The Session MCP Server has no native double-click; emulate it.
-        self._tool("act_click", target=self._point(x, y))
-        self._tool("act_click", target=self._point(x, y))
+        self._tool("act_click", target=self._point_at(x, y))
+        self._tool("act_click", target=self._point_at(x, y))
         return self.current_state()
 
     def triple_click_at(self, x: int, y: int) -> EnvState:
         for _ in range(3):
-            self._tool("act_click", target=self._point(x, y))
+            self._tool("act_click", target=self._point_at(x, y))
         return self.current_state()
 
     def middle_click_at(self, x: int, y: int) -> EnvState:
-        self._tool("act_click", target=self._point(x, y), options={"button": "middle"})
+        self._tool("act_click", target=self._point_at(x, y), options={"button": "middle"})
         return self.current_state()
 
     def right_click_at(self, x: int, y: int) -> EnvState:
-        self._tool("act_click", target=self._point(x, y), options={"button": "right"})
+        self._tool("act_click", target=self._point_at(x, y), options={"button": "right"})
         return self.current_state()
 
     def hover_at(self, x: int, y: int) -> EnvState:
-        self._tool("act_mouseMove", target=self._point(x, y))
+        self._tool("act_mouseMove", target=self._point_at(x, y))
         return self.current_state()
 
     def mouse_down(self, x: int, y: int) -> EnvState:
@@ -503,11 +570,11 @@ class WebfuseComputer(Computer):
             "mouse_down/mouse_up (press-and-hold) is not supported by the "
             "Session MCP Server; only the pointer move is performed.",
         )
-        self._tool("act_mouseMove", target=self._point(x, y), options={"persistent": True})
+        self._tool("act_mouseMove", target=self._point_at(x, y), options={"persistent": True})
         return self.current_state()
 
     def mouse_up(self, x: int, y: int) -> EnvState:
-        self._tool("act_mouseMove", target=self._point(x, y))
+        self._tool("act_mouseMove", target=self._point_at(x, y))
         return self.current_state()
 
     def drag_and_drop(
@@ -521,8 +588,8 @@ class WebfuseComputer(Computer):
             "drag_and_drop is not supported by the Session MCP Server; "
             "performing pointer moves only (no button hold).",
         )
-        self._tool("act_mouseMove", target=self._point(x, y), options={"persistent": True})
-        self._tool("act_mouseMove", target=self._point(destination_x, destination_y))
+        self._tool("act_mouseMove", target=self._point_at(x, y), options={"persistent": True})
+        self._tool("act_mouseMove", target=self._point_at(destination_x, destination_y))
         return self.current_state()
 
     # -- Scrolling -----------------------------------------------------------
@@ -537,7 +604,7 @@ class WebfuseComputer(Computer):
         axis, amount = self._scroll_axis_amount(direction, magnitude)
         self._tool(
             "act_scroll",
-            target=self._point(x, y),
+            target=self._point_at(x, y),
             amount=amount,
             options={"direction": axis},
         )
@@ -569,15 +636,17 @@ class WebfuseComputer(Computer):
     # -- Typing --------------------------------------------------------------
 
     def type_text(self, text: str, press_enter: bool = False) -> EnvState:
-        # Type into whatever currently holds focus, appending at the cursor.
+        # No coordinate is given, so type into the last interacted-with element
+        # (the model clicks a field before typing). Append at the cursor.
+        target = self._focus_target()
         self._tool(
             "act_type",
-            target=":focus",
+            target=target,
             text=text,
             options={"overwrite": False, "followFocus": True},
         )
         if press_enter:
-            self._tool("act_keyPress", target=":focus", key="Enter")
+            self._tool("act_keyPress", target=target, key="Enter")
         return self.current_state()
 
     def type_text_at(
@@ -588,14 +657,15 @@ class WebfuseComputer(Computer):
         press_enter: bool = False,
         clear_before_typing: bool = True,
     ) -> EnvState:
+        target = self._point_at(x, y)
         self._tool(
             "act_type",
-            target=self._point(x, y),
+            target=target,
             text=text,
             options={"overwrite": clear_before_typing, "followFocus": True},
         )
         if press_enter:
-            self._tool("act_keyPress", target=":focus", key="Enter")
+            self._tool("act_keyPress", target=target, key="Enter")
         return self.current_state()
 
     # -- Keyboard ------------------------------------------------------------
@@ -618,7 +688,7 @@ class WebfuseComputer(Computer):
             return self.current_state()
         self._tool(
             "act_keyPress",
-            target=":focus",
+            target=self._focus_target(),
             key=self._map_key(main_key),
             options=options,
         )
@@ -637,7 +707,7 @@ class WebfuseComputer(Computer):
         return self.current_state()
 
     def key_up(self, key: str) -> EnvState:
-        self._tool("act_keyPress", target=":focus", key=self._map_key(key))
+        self._tool("act_keyPress", target=self._focus_target(), key=self._map_key(key))
         return self.current_state()
 
     @staticmethod
