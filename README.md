@@ -140,7 +140,7 @@ The reliable path is to open a Session in your browser and pass its ID:
 python main.py --query="Go to Google and type 'Hello World' into the search bar" --env="webfuse"
 ```
 
-Set `WEBFUSE_AUTOMATION_KEY` and `WEBFUSE_SESSION_ID` (the path segment after the hostname in the session URL). If your domain is not `webfuse.com`, also set `WEBFUSE_MCP_URL` (e.g. `https://session-mcp.<your-domain>/mcp`).
+Set `WEBFUSE_AUTOMATION_KEY` and `WEBFUSE_SESSION_ID` (the path segment after the hostname in the session URL). The session ID can also be passed on the command line with `--session_id`, which overrides the environment variable. If your domain is not `webfuse.com`, also set `WEBFUSE_MCP_URL` (e.g. `https://session-mcp.<your-domain>/mcp`).
 
 Alternatively, let the provider start/stop a session for you by setting `WEBFUSE_REST_API_KEY` + `WEBFUSE_SPACE_SLUG` (and `WEBFUSE_SPACE_ID` so it can be ended) instead of `WEBFUSE_SESSION_ID`.
 
@@ -167,6 +167,7 @@ The `main.py` script is the command-line interface (CLI) for running the browser
 | `--initial_url` | The initial URL to load when the browser starts. | No | https://www.google.com | All |
 | `--highlight_mouse` | If specified, the agent will attempt to highlight the mouse cursor's position in the screenshots. This is useful for visual debugging. | No | False (not highlighted) | `playwright` |
 | `--model` | The model to use. See the "Available Models" section for more information. | No | `gemini-3.5-flash` | All |
+| `--session_id` | The Webfuse Session ID to control. Overrides the `WEBFUSE_SESSION_ID` environment variable. | No | N/A | `webfuse` |
 
 ### Environment Variables
 

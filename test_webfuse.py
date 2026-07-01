@@ -198,6 +198,7 @@ class TestMainWebfuse(unittest.TestCase):
         mock_args.model = "test_model"
         mock_args.initial_url = "test_url"
         mock_args.highlight_mouse = False
+        mock_args.session_id = "test_session"
         mock_arg_parser.return_value.parse_args.return_value = mock_args
 
         import main
@@ -207,6 +208,7 @@ class TestMainWebfuse(unittest.TestCase):
         mock_webfuse_computer.assert_called_once_with(
             screen_size=main.PLAYWRIGHT_SCREEN_SIZE,
             initial_url="test_url",
+            session_id="test_session",
         )
         mock_browser_agent.assert_called_once()
         mock_browser_agent.return_value.agent_loop.assert_called_once()

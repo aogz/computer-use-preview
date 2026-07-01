@@ -104,6 +104,7 @@ class WebfuseComputer(Computer):
         screen_size: tuple[int, int],
         initial_url: str = "https://www.google.com",
         search_engine_url: str = "https://www.google.com",
+        session_id: Optional[str] = None,
     ):
         self._initial_url = initial_url
         self._screen_size = screen_size
@@ -119,7 +120,10 @@ class WebfuseComputer(Computer):
         self._mcp_url = os.environ.get(
             "WEBFUSE_MCP_URL", "https://session-mcp.webfuse.com/mcp"
         )
-        self._session_id = os.environ.get("WEBFUSE_SESSION_ID", "").strip()
+        # An explicit session_id argument takes precedence over the env var.
+        self._session_id = (
+            session_id or os.environ.get("WEBFUSE_SESSION_ID", "")
+        ).strip()
         self._rest_key = os.environ.get("WEBFUSE_REST_API_KEY", "").strip()
         self._space_slug = os.environ.get("WEBFUSE_SPACE_SLUG", "").strip()
         self._space_id = os.environ.get("WEBFUSE_SPACE_ID", "").strip()

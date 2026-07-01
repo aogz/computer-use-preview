@@ -57,6 +57,15 @@ def main() -> int:
         default='gemini-3.5-flash',
         help="Set which main model to use.",
     )
+    parser.add_argument(
+        "--session_id",
+        type=str,
+        default=None,
+        help=(
+            "Webfuse Session ID to control. Overrides WEBFUSE_SESSION_ID. "
+            "Only used with --env=webfuse."
+        ),
+    )
     args = parser.parse_args()
 
     if args.env == "playwright":
@@ -74,6 +83,7 @@ def main() -> int:
         env = WebfuseComputer(
             screen_size=PLAYWRIGHT_SCREEN_SIZE,
             initial_url=args.initial_url,
+            session_id=args.session_id,
         )
     else:
         raise ValueError("Unknown environment: ", args.env)
