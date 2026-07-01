@@ -53,6 +53,12 @@ from ..computer import Computer, EnvState
 # reconnect before then so long agent runs keep working.
 _RECONNECT_AFTER_SECONDS = 150
 
+# Name of the custom MCP tool that reports the session screen size. It is not a
+# built-in tool; it is registered by the bundled screen_size_extension (see
+# computers/webfuse/screen_size_extension/). When the extension is not installed
+# the provider falls back to the screenshot's pixel dimensions.
+_SCREEN_SIZE_TOOL = "get_screen_size"
+
 # Maps the model's key vocabulary onto ``KeyboardEvent.key`` names expected by
 # the Automation API's act.keyPress. Single printable characters are passed
 # through unchanged (preserving case).
@@ -110,9 +116,11 @@ class WebfuseComputer(Computer):
         self._screen_size = screen_size
         self._search_engine_url = search_engine_url
 
-        # Observed pixel size of the most recent screenshot. The agent uses
-        # screen_size() to denormalize the model's 0-1000 coordinates, so this
-        # must track the actual screenshot resolution to keep clicks aligned.
+        # Dynamic screen size. The agent uses screen_size() to denormalize the
+        # model's 0-1000 coordinates, so this must track the real resolution.
+        # It is seeded from the constructor value, then established from the
+        # custom get_screen_size MCP tool at connect, and reconciled to each
+        # screenshot's pixel dimensions (the authoritative value for clicks).
         self._last_size = screen_size
 
         # Config from the environment.
@@ -176,6 +184,10 @@ class WebfuseComputer(Computer):
             color="green",
             attrs=["bold"],
         )
+
+        # Establish the real, dynamic screen size up front via the custom MCP
+        # tool, rather than trusting the size passed to the constructor.
+        self._fetch_screen_size()
 
         self.navigate(self._initial_url)
         return self
@@ -344,12 +356,39 @@ class WebfuseComputer(Computer):
         result = self._tool("see_guiSnapshot", quality=0.6)
         raw = self._decode_image(result)
         image = Image.open(BytesIO(raw))
+        # The model normalizes coordinates against the image it is shown, so the
+        # screenshot's own pixel dimensions are the authoritative screen size
+        # for denormalization. Keep _last_size reconciled to it every frame.
         self._last_size = image.size
         if image.mode not in ("RGB", "RGBA"):
             image = image.convert("RGB")
         out = BytesIO()
         image.save(out, format="PNG")
         return out.getvalue()
+
+    def _fetch_screen_size(self):
+        """Seed the screen size from the custom get_screen_size MCP tool.
+
+        This removes the dependence on the size passed to the constructor for
+        anything that reads screen_size() before the first screenshot. It is
+        best-effort: the tool only exists when the screen_size_extension is
+        installed in the Space; otherwise the screenshot dimensions take over
+        on the first frame.
+        """
+        try:
+            result = self._tool(_SCREEN_SIZE_TOOL)
+            data = json.loads(self._text(result))
+            width, height = int(data["width"]), int(data["height"])
+            if width > 0 and height > 0:
+                self._last_size = (width, height)
+        except Exception as e:  # noqa: BLE001 - optional, degrade gracefully
+            self._warn_once(
+                "screen_size_tool",
+                f"custom '{_SCREEN_SIZE_TOOL}' MCP tool unavailable; screen size "
+                "will be taken from screenshot dimensions instead. Install "
+                "computers/webfuse/screen_size_extension in the Space to enable "
+                f"it. ({e})",
+            )
 
     @staticmethod
     def _decode_image(result) -> bytes:

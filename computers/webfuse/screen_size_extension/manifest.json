@@ -1,0 +1,19 @@
+{
+    "manifest_version": 3,
+    "version": "1.0",
+    "name": "Screen Size MCP Tool",
+    "description": "Exposes the Webfuse session screen size as a custom MCP automation tool (get_screen_size), so automation clients can query the real, dynamic viewport instead of assuming a fixed size.",
+    "background": {
+        "service_worker": "service-worker.js"
+    },
+    "tools": [
+        {
+            "name": "get_screen_size",
+            "description": "Return the current Webfuse session screen size as JSON: {\"width\": <px>, \"height\": <px>}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    ]
+}

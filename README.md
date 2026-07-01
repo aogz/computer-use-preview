@@ -146,6 +146,8 @@ Alternatively, let the provider start/stop a session for you by setting `WEBFUSE
 
 > Note: the Session MCP Server executes on the active tab's owner, and does not expose press-and-hold primitives, so `drag_and_drop` and `mouse_down`/`mouse_up`/`key_down`/`key_up` are best-effort only.
 
+*Dynamic screen size:* a Webfuse session's viewport is dynamic, but the Session MCP Server has no built-in tool to report it. The provider ships a small Webfuse Extension (`computers/webfuse/screen_size_extension/`) that registers a custom `get_screen_size` MCP tool; the provider calls it right after connecting to establish the real size. Install the extension in your Space (Session Editor → Extensions → GitHub/upload) to enable it. Without it, the provider falls back to the screenshot's pixel dimensions (which is what the model's coordinates are relative to anyway), so it still works — it just can't know the size before the first screenshot.
+
 **Available Models:**
 
 You can choose the model to use by specifying the ```--model <model name>``` flag. Available options on Gemini Developer API and Vertex AI Client:

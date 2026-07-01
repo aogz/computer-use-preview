@@ -181,6 +181,22 @@ class TestWebfuseComputer(unittest.TestCase):
     def test_screen_size_defaults_to_configured(self):
         self.assertEqual(self.computer.screen_size(), (1440, 900))
 
+    def test_fetch_screen_size_from_custom_tool(self):
+        result = MagicMock()
+        with patch.object(
+            WebfuseComputer, "_text", return_value='{"width": 1920, "height": 1080}'
+        ):
+            self.computer._tool = MagicMock(return_value=result)
+            self.computer._fetch_screen_size()
+        self.computer._tool.assert_called_once_with("get_screen_size")
+        self.assertEqual(self.computer.screen_size(), (1920, 1080))
+
+    def test_fetch_screen_size_falls_back_when_tool_missing(self):
+        # Tool not installed -> _tool raises -> keep the prior (configured) size.
+        self.computer._tool = MagicMock(side_effect=RuntimeError("unknown tool"))
+        self.computer._fetch_screen_size()
+        self.assertEqual(self.computer.screen_size(), (1440, 900))
+
     def test_unsupported_drag_is_best_effort(self):
         self.computer.drag_and_drop(1, 2, 3, 4)
         names = [call.args[0] for call in self.computer._tool.call_args_list]
