@@ -146,7 +146,16 @@ Alternatively, let the provider start/stop a session for you by setting `WEBFUSE
 
 > Note: the Session MCP Server executes on the active tab's owner, and does not expose press-and-hold primitives, so `drag_and_drop` and `mouse_down`/`mouse_up`/`key_down`/`key_up` are best-effort only.
 
-*Dynamic screen size:* a Webfuse session's viewport is dynamic, but the Session MCP Server has no built-in tool to report it. The provider ships a small Webfuse Extension (`computers/webfuse/screen_size_extension/`) that registers a custom `get_screen_size` MCP tool; the provider calls it right after connecting to establish the real size. Install the extension in your Space (Session Editor → Extensions → GitHub/upload) to enable it. Without it, the provider falls back to the screenshot's pixel dimensions (which is what the model's coordinates are relative to anyway), so it still works — it just can't know the size before the first screenshot.
+*Dynamic screen size (required):* a Webfuse session's viewport is dynamic, but the Session MCP Server has no built-in tool to report it. The provider ships a small Webfuse Extension (`computers/webfuse/screen_size_extension/`) that registers a custom `get_screen_size` MCP tool; the provider calls it right after connecting, and again whenever the snapshot dimensions change. **Install the extension in your Space** (Session Editor → Extensions → GitHub/upload).
+
+This matters for correctness, not just convenience. A raw `see_guiSnapshot` differs from the coordinate space of an `[x,y]` target in two ways:
+
+- **Scale** — snapshots are in *device* pixels, targets in *CSS* pixels, differing by the session's `devicePixelRatio`.
+- **Origin** — the snapshot also captures the Webfuse session UI topbar, which sits *above* the page's origin, so page `y=0` is not the top of the image.
+
+Measured on a real session: a 1815x975 viewport with a 40 CSS px topbar snapshots at 2268x1268 (dpr 1.25). Using that frame directly puts every click 1.25× too far out and ~50px too low. The provider derives both corrections from the reported viewport, then crops the chrome and downscales to CSS pixels, so the space the model normalizes against is exactly the space Webfuse actuates in. Cropping also keeps the model from trying to click Webfuse's own UI, which the Automation API cannot address.
+
+Without the extension neither correction can be derived, the provider falls back to raw snapshot dimensions, and clicks land off target on any session with a topbar or dpr ≠ 1. A warning is printed when that fallback is active.
 
 **Available Models:**
 

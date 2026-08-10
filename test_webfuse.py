@@ -22,6 +22,8 @@ import os
 import unittest
 from unittest.mock import MagicMock, patch
 
+from PIL import Image
+
 from computers import EnvState, WebfuseComputer
 
 
@@ -212,6 +214,123 @@ class TestWebfuseComputer(unittest.TestCase):
         self.computer._tool = MagicMock(side_effect=RuntimeError("unknown tool"))
         self.computer._fetch_screen_size()
         self.assertEqual(self.computer.screen_size(), (1440, 900))
+
+    # -- transient tool errors ----------------------------------------------
+
+    @staticmethod
+    def _result(is_error, text=""):
+        item = MagicMock()
+        item.type = "text"
+        item.text = text
+        result = MagicMock()
+        result.isError = is_error
+        result.content = [item]
+        return result
+
+    def _call_real_tool(self, name="act_click", **kwargs):
+        # setUp stubs the _tool attribute, so go through the class to exercise
+        # the real implementation.
+        return WebfuseComputer._tool(self.computer, name, **kwargs)
+
+    def test_tool_retries_a_navigation_race(self):
+        reload_err = self._result(
+            True, "Automation command failed: the page reloaded while the "
+                  "command was running; please retry."
+        )
+        ok = self._result(False)
+        self.computer._request = MagicMock(side_effect=[reload_err, ok])
+        with patch("computers.webfuse.webfuse.time.sleep"):
+            self.assertIs(self._call_real_tool(), ok)
+        self.assertEqual(self.computer._request.call_count, 2)
+
+    def test_tool_does_not_retry_a_real_failure(self):
+        err = self._result(True, "Target must resolve to editable element")
+        self.computer._request = MagicMock(return_value=err)
+        with patch("computers.webfuse.webfuse.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                self._call_real_tool("act_type")
+        self.assertEqual(self.computer._request.call_count, 1)
+
+    def test_tool_gives_up_on_a_persistent_transient_error(self):
+        err = self._result(True, "the page reloaded while the command was running")
+        self.computer._request = MagicMock(return_value=err)
+        with patch("computers.webfuse.webfuse.time.sleep"):
+            with self.assertRaises(RuntimeError):
+                self._call_real_tool()
+        self.assertEqual(self.computer._request.call_count, 4)  # 1 try + 3 retries
+
+    # -- snapshot -> page coordinate frame ----------------------------------
+
+    def test_to_page_frame_is_identity_without_a_known_viewport(self):
+        # No get_screen_size tool -> nothing can be derived, so leave the frame
+        # untouched rather than guessing.
+        image = Image.new("RGB", (2268, 1268))
+        self.assertIsNone(self.computer._viewport_size)
+        self.assertEqual(self.computer._to_page_frame(image).size, (2268, 1268))
+
+    def test_to_page_frame_removes_dpr_and_chrome(self):
+        # Real measured session: 1815x975 viewport, 40 CSS px topbar, dpr 1.25.
+        self.computer._viewport_size = (1815, 975)
+        image = Image.new("RGB", (2268, 1268))
+        self.assertEqual(self.computer._to_page_frame(image).size, (1815, 975))
+
+    def test_to_page_frame_crops_chrome_from_the_top(self):
+        # Page origin sits below the chrome, so the chrome rows must be the ones
+        # discarded. Paint the top band distinctly and check it is gone.
+        self.computer._viewport_size = (100, 100)
+        image = Image.new("RGB", (200, 300), color=(0, 0, 0))
+        # dpr = 200/100 = 2, so chrome = 300 - 100*2 = 100px at the top.
+        for y in range(100):
+            for x in range(200):
+                image.putpixel((x, y), (255, 0, 0))
+        out = self.computer._to_page_frame(image)
+        self.assertEqual(out.size, (100, 100))
+        self.assertEqual(out.getpixel((50, 2)), (0, 0, 0))
+
+    def test_chrome_tracks_the_viewport_at_a_fixed_snapshot_size(self):
+        # Opening a second tab shows the session UI topbar, which shrinks the
+        # page viewport WITHOUT changing the snapshot dimensions. The crop has
+        # to follow the viewport, not the snapshot size.
+        def frame_with_red_top_band(rows):
+            image = Image.new("RGB", (2268, 1268), color=(0, 0, 0))
+            for y in range(rows):
+                for x in range(0, 2268, 4):  # sparse is enough to tint the band
+                    for xx in range(x, min(x + 4, 2268)):
+                        image.putpixel((xx, y), (255, 0, 0))
+            return image
+
+        # No topbar: viewport fills the frame, so nothing may be cropped.
+        self.computer._viewport_size = (1815, 1015)
+        out = self.computer._to_page_frame(frame_with_red_top_band(50))
+        self.assertEqual(out.size, (1815, 1015))
+        self.assertGreater(out.getpixel((900, 10))[0], 100, "band must survive")
+
+        # Topbar present at the very same snapshot size: 50px must come off.
+        self.computer._viewport_size = (1815, 975)
+        out = self.computer._to_page_frame(frame_with_red_top_band(50))
+        self.assertEqual(out.size, (1815, 975))
+        self.assertLess(out.getpixel((900, 10))[0], 100, "band must be cropped")
+
+    def test_fetch_screen_size_stops_probing_a_missing_tool(self):
+        self.computer._tool = MagicMock(side_effect=RuntimeError("unknown tool"))
+        self.computer._fetch_screen_size()
+        self.computer._fetch_screen_size()
+        self.computer._fetch_screen_size()
+        self.assertEqual(self.computer._tool.call_count, 1)
+
+    def test_to_page_frame_scales_when_there_is_no_chrome(self):
+        self.computer._viewport_size = (1000, 500)
+        image = Image.new("RGB", (2000, 1000))
+        self.assertEqual(self.computer._to_page_frame(image).size, (1000, 500))
+
+    def test_to_page_frame_ignores_absurd_chrome_height(self):
+        # A bogus viewport reading must not crop the page away entirely.
+        self.computer._viewport_size = (100, 10)
+        image = Image.new("RGB", (100, 300), color=(1, 2, 3))
+        out = self.computer._to_page_frame(image)
+        self.assertEqual(out.size, (100, 10))
+        # Resized from the full frame, not from a sliver above the page.
+        self.assertEqual(out.getpixel((50, 5)), (1, 2, 3))
 
     def test_unsupported_drag_is_best_effort(self):
         self.computer.drag_and_drop(1, 2, 3, 4)

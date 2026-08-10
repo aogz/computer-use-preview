@@ -53,6 +53,14 @@ from ..computer import Computer, EnvState
 # reconnect before then so long agent runs keep working.
 _RECONNECT_AFTER_SECONDS = 150
 
+# Tool-level errors that are races rather than real failures: a command issued
+# while the page happens to be navigating. The server asks the client to retry.
+_TRANSIENT_TOOL_ERRORS = (
+    "page reloaded while the command was running",
+    "please retry",
+)
+_TRANSIENT_TOOL_RETRIES = 3
+
 # Name of the custom MCP tool that reports the session screen size. It is not a
 # built-in tool; it is registered by the bundled screen_size_extension (see
 # computers/webfuse/screen_size_extension/). When the extension is not installed
@@ -116,12 +124,39 @@ class WebfuseComputer(Computer):
         self._screen_size = screen_size
         self._search_engine_url = search_engine_url
 
-        # Dynamic screen size. The agent uses screen_size() to denormalize the
-        # model's 0-1000 coordinates, so this must track the real resolution.
-        # It is seeded from the constructor value, then established from the
-        # custom get_screen_size MCP tool at connect, and reconciled to each
-        # screenshot's pixel dimensions (the authoritative value for clicks).
+        # Dynamic screen size, in CSS pixels. The agent uses screen_size() to
+        # denormalize the model's 0-1000 coordinates into a value passed
+        # straight to the Automation API as an '[x,y]' target, and that target
+        # is interpreted in CSS pixels. So this must track the CSS *viewport*,
+        # not the pixel dimensions of the GUI snapshot: those differ both by the
+        # session's devicePixelRatio and by the session UI chrome the snapshot
+        # includes (e.g. a 1815x975 viewport plus a 40 CSS px topbar snapshots
+        # at 2268x1268 at dpr 1.25). Denormalizing against the raw frame scales
+        # every coordinate up by the dpr and shifts it down by the chrome,
+        # landing clicks progressively further right and further down than
+        # intended. _to_page_frame removes both discrepancies.
+        #
+        # Seeded from the constructor value, then established from the custom
+        # get_screen_size MCP tool at connect.
         self._last_size = screen_size
+
+        # CSS viewport as reported by get_screen_size, or None when the
+        # screen_size_extension is not installed in the Space.
+        self._viewport_size: Optional[tuple[int, int]] = None
+
+        # Pixel dimensions of the most recent raw GUI snapshot. dpr is stable
+        # for a session, so a change here means the viewport itself changed and
+        # the CSS size needs re-establishing.
+        self._last_raw_size: Optional[tuple[int, int]] = None
+
+        # Height in device pixels of the session UI chrome captured above the
+        # page origin, tracked only so the crop is logged when it changes. It is
+        # not stable across a run: the topbar appears once a second tab exists.
+        self._chrome_px: Optional[int] = None
+
+        # Set once get_screen_size is found to be missing, so the per-frame
+        # viewport read does not keep paying for a tool that is not installed.
+        self._screen_size_tool_missing = False
 
         # Config from the environment.
         self._automation_key = os.environ["WEBFUSE_AUTOMATION_KEY"]
@@ -366,12 +401,25 @@ class WebfuseComputer(Computer):
             return await self._mcp.call_tool(name, args)
 
     def _tool(self, name: str, **kwargs):
-        """Call an MCP tool on the bound session, raising on tool errors."""
+        """Call an MCP tool on the bound session, raising on tool errors.
+
+        Retries the handful of errors that signal a race with an in-flight
+        navigation rather than a real failure -- typing into a field and
+        pressing Enter, for instance, submits the page, and the follow-up
+        screenshot can arrive mid-reload.
+        """
         args = {"session_id": self._session_id, **kwargs}
-        result = self._request(name, args)
-        if getattr(result, "isError", False):
-            raise RuntimeError(f"Webfuse tool {name} failed: {self._text(result)}")
-        return result
+        for attempt in range(_TRANSIENT_TOOL_RETRIES + 1):
+            result = self._request(name, args)
+            if not getattr(result, "isError", False):
+                return result
+            message = self._text(result)
+            lowered = message.lower()
+            transient = any(m in lowered for m in _TRANSIENT_TOOL_ERRORS)
+            if transient and attempt < _TRANSIENT_TOOL_RETRIES:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Webfuse tool {name} failed: {message}")
 
     @staticmethod
     def _text(result) -> str:
@@ -401,15 +449,23 @@ class WebfuseComputer(Computer):
         result = self._tool("see_guiSnapshot", quality=0.6)
         raw = self._decode_image(result)
         image = Image.open(BytesIO(raw))
-        # The model normalizes coordinates against the image it is shown, so the
-        # screenshot's own pixel dimensions are the authoritative screen size
-        # for denormalization. Keep _last_size reconciled to it every frame.
-        if image.size != self._last_size:
-            termcolor.cprint(
-                f"[webfuse] screenshot size changed: {self._last_size} -> "
-                f"{image.size} (format={image.format}, mode={image.mode})",
-                color="cyan",
-            )
+
+        # The snapshot is captured in device pixels and includes the session UI
+        # chrome, while '[x,y]' targets are CSS pixels measured from the page
+        # origin. Reconcile the two so the model normalizes against exactly the
+        # space Webfuse actuates in (see _to_page_frame).
+        #
+        # The viewport is re-read every frame rather than only when the snapshot
+        # dimensions change, because the two are independent: the session UI
+        # topbar appears as soon as a second tab exists, which shrinks the page
+        # viewport while the snapshot stays exactly the same size. Anything that
+        # cached the viewport across frames would keep cropping the wrong amount
+        # for the rest of the run.
+        self._fetch_screen_size()
+        self._last_raw_size = image.size
+
+        image = self._to_page_frame(image)
+
         self._last_size = image.size
         if image.mode not in ("RGB", "RGBA"):
             image = image.convert("RGB")
@@ -417,28 +473,94 @@ class WebfuseComputer(Computer):
         image.save(out, format="PNG")
         return out.getvalue()
 
-    def _fetch_screen_size(self):
-        """Seed the screen size from the custom get_screen_size MCP tool.
+    def _to_page_frame(self, image: "Image.Image") -> "Image.Image":
+        """Convert a raw GUI snapshot into the page's own CSS-pixel frame.
 
-        This removes the dependence on the size passed to the constructor for
-        anything that reads screen_size() before the first screenshot. It is
-        best-effort: the tool only exists when the screen_size_extension is
-        installed in the Space; otherwise the screenshot dimensions take over
-        on the first frame.
+        A snapshot differs from the coordinate space of an '[x,y]' target in two
+        ways, and both have to be undone or every click lands off target:
+
+        1. Scale. The snapshot is in device pixels, targets are in CSS pixels,
+           so they differ by the session's devicePixelRatio.
+        2. Origin. The snapshot also captures the Webfuse session UI chrome
+           (the topbar), which sits *above* the page's origin. Page y=0 is the
+           first row below that chrome, not the top of the image.
+
+        Both are derived from the reported viewport rather than hardcoded, since
+        dpr and the chrome height vary by session and can change mid-run. The
+        chrome is full width, so the horizontal scale gives a clean dpr; what
+        the snapshot covers vertically beyond the viewport is the chrome.
+
+        Cropping the chrome away also stops the model from trying to click
+        Webfuse's own UI, which is not addressable through the Automation API.
         """
+        if not self._viewport_size:
+            return image
+
+        view_w, view_h = self._viewport_size
+        raw_w, raw_h = image.size
+        if view_w <= 0 or view_h <= 0 or raw_w <= 0:
+            return image
+
+        dpr = raw_w / view_w
+        chrome_px = int(round(raw_h - view_h * dpr))
+        # Guard against a bogus viewport reading cropping away the whole page.
+        croppable = 0 < chrome_px < raw_h // 2
+        effective = chrome_px if croppable else 0
+        if effective != self._chrome_px:
+            termcolor.cprint(
+                f"[webfuse] session UI chrome above the page origin: "
+                f"{self._chrome_px}px -> {effective}px (dpr={dpr:.4f})",
+                color="cyan",
+            )
+            self._chrome_px = effective
+        if croppable:
+            image = image.crop((0, chrome_px, raw_w, raw_h))
+
+        if image.size != self._viewport_size:
+            image = image.resize(self._viewport_size, Image.LANCZOS)
+        return image
+
+    def _fetch_screen_size(self):
+        """Establish the CSS viewport from the custom get_screen_size MCP tool.
+
+        The CSS viewport is what '[x,y]' targets are measured in, so this is the
+        size screenshots are scaled to and coordinates are denormalized against.
+
+        Called before every frame, since the viewport changes whenever the
+        session UI chrome appears or disappears (opening a second tab shows the
+        topbar) or the user resizes their window.
+
+        The tool only exists when the screen_size_extension is installed in the
+        Space. Without it the dpr cannot be determined, so the provider falls
+        back to the snapshot's own pixel dimensions -- which is correct only at
+        dpr 1 with no chrome, and misaims clicks otherwise. Hence the loud
+        warning, and the flag that stops us re-probing a tool that is not there.
+        """
+        if self._screen_size_tool_missing:
+            return
         try:
             result = self._tool(_SCREEN_SIZE_TOOL)
             data = json.loads(self._text(result))
             width, height = int(data["width"]), int(data["height"])
             if width > 0 and height > 0:
+                if self._viewport_size and self._viewport_size != (width, height):
+                    termcolor.cprint(
+                        f"[webfuse] CSS viewport changed: {self._viewport_size} "
+                        f"-> {(width, height)}",
+                        color="cyan",
+                    )
+                self._viewport_size = (width, height)
                 self._last_size = (width, height)
         except Exception as e:  # noqa: BLE001 - optional, degrade gracefully
+            self._screen_size_tool_missing = True
             self._warn_once(
                 "screen_size_tool",
-                f"custom '{_SCREEN_SIZE_TOOL}' MCP tool unavailable; screen size "
-                "will be taken from screenshot dimensions instead. Install "
-                "computers/webfuse/screen_size_extension in the Space to enable "
-                f"it. ({e})",
+                f"custom '{_SCREEN_SIZE_TOOL}' MCP tool unavailable, so the CSS "
+                "viewport is unknown and snapshot pixel dimensions are used "
+                "instead. On a session whose devicePixelRatio is not 1 this "
+                "scales every coordinate by the dpr and clicks will land off "
+                "target. Install computers/webfuse/screen_size_extension in the "
+                f"Space to fix this. ({e})",
             )
 
     @staticmethod
