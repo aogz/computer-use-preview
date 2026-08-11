@@ -126,18 +126,34 @@ class BrowserAgent:
         excluded_predefined_functions = []
 
         # Add your own custom functions here.
+        extra_callables = [multiply_numbers]
+        # Environments may contribute tools of their own -- e.g. Webfuse can
+        # read the DOM and act on an element by id, neither of which the
+        # vision-based predefined functions can express. Their docstrings tell
+        # the model when to reach for them.
+        extra_callables.extend(browser_computer.extra_functions())
+        self._extra_functions = {fn.__name__: fn for fn in extra_callables}
+
         custom_functions = [
-            # For example:
-            types.FunctionDeclaration.from_callable(
-                client=self._client, callable=multiply_numbers
-            )
+            types.FunctionDeclaration.from_callable(client=self._client, callable=fn)
+            for fn in extra_callables
         ]
+
+        # Cross-tool policy from the environment (e.g. "stay visual, use the DOM
+        # tools only as a fallback"). A docstring cannot express an ordering
+        # between tools, because the model only reads the one it is already
+        # considering; the system instruction can. Omitted entirely when the
+        # environment has nothing to say.
+        guidance = browser_computer.tool_guidance()
+        if not isinstance(guidance, str) or not guidance.strip():
+            guidance = ""
 
         self._generate_content_config = GenerateContentConfig(
             temperature=1,
             top_p=0.95,
             top_k=40,
             max_output_tokens=8192,
+            system_instruction=guidance or None,
             tools=[
                 types.Tool(
                     computer_use=types.ComputerUse(
@@ -266,9 +282,10 @@ class BrowserAgent:
                 destination_x=destination_x,
                 destination_y=destination_y,
             )
-        # Handle the custom function declarations here.
-        elif action.name == multiply_numbers.__name__:
-            return multiply_numbers(x=action.args["x"], y=action.args["y"])
+        # Handle the custom function declarations here, including any the
+        # environment contributed via Computer.extra_functions().
+        elif action.name in self._extra_functions:
+            return self._extra_functions[action.name](**(action.args or {}))
         else:
             raise ValueError(f"Unsupported function: {action}")
 
@@ -345,9 +362,10 @@ class BrowserAgent:
                 destination_x=destination_x,
                 destination_y=destination_y,
             )
-        # Handle the custom function declarations here.
-        elif action.name == multiply_numbers.__name__:
-            return multiply_numbers(x=action.args["x"], y=action.args["y"])
+        # Handle the custom function declarations here, including any the
+        # environment contributed via Computer.extra_functions().
+        elif action.name in self._extra_functions:
+            return self._extra_functions[action.name](**(action.args or {}))
         else:
             raise ValueError(f"Unsupported function: {action}")
 
@@ -513,8 +531,28 @@ class BrowserAgent:
                     )
                 )
             elif isinstance(fc_result, dict):
+                # An extra tool that actuated the page can hand back fresh
+                # visual state under "screenshot"; send it as an image rather
+                # than trying to serialize raw bytes into the JSON response.
+                response = {**fc_result, **extra_fr_fields}
+                screenshot = response.pop("screenshot", None)
+                parts = (
+                    [
+                        types.FunctionResponsePart(
+                            inline_data=types.FunctionResponseBlob(
+                                mime_type="image/png", data=screenshot
+                            )
+                        )
+                    ]
+                    if screenshot
+                    else None
+                )
                 function_responses.append(
-                    FunctionResponse(name=function_call.name, response=fc_result)
+                    FunctionResponse(
+                        name=function_call.name,
+                        response=response,
+                        parts=parts,
+                    )
                 )
 
         self._contents.append(
@@ -525,32 +563,21 @@ class BrowserAgent:
         )
 
         # only keep screenshots in the few most recent turns, remove the screenshot images from the old turns.
+        # Keyed on whether a response actually carries attached parts rather
+        # than on the function's name, so that images returned by environment
+        # contributed tools are pruned on the same schedule as the built-ins.
+        def carries_screenshot(part) -> bool:
+            return bool(part.function_response and part.function_response.parts)
+
         turn_with_screenshots_found = 0
         for content in reversed(self._contents):
             if content.role == "user" and content.parts:
-                # check if content has screenshot of the predefined computer use functions.
-                has_screenshot = False
-                for part in content.parts:
-                    if (
-                        part.function_response
-                        and part.function_response.parts
-                        and part.function_response.name
-                        in (PREDEFINED_COMPUTER_USE_FUNCTIONS + LEGACY_PREDEFINED_COMPUTER_USE_FUNCTIONS)
-                    ):
-                        has_screenshot = True
-                        break
-
-                if has_screenshot:
+                if any(carries_screenshot(part) for part in content.parts):
                     turn_with_screenshots_found += 1
                     # remove the screenshot image if the number of screenshots exceed the limit.
                     if turn_with_screenshots_found > MAX_RECENT_TURN_WITH_SCREENSHOTS:
                         for part in content.parts:
-                            if (
-                                part.function_response
-                                and part.function_response.parts
-                                and part.function_response.name
-                                in (PREDEFINED_COMPUTER_USE_FUNCTIONS + LEGACY_PREDEFINED_COMPUTER_USE_FUNCTIONS)
-                            ):
+                            if carries_screenshot(part):
                                 part.function_response.parts = None
 
         return "CONTINUE"

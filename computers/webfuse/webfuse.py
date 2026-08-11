@@ -850,3 +850,220 @@ class WebfuseComputer(Computer):
 
     def take_screenshot(self) -> EnvState:
         return self.current_state()
+
+    # -- Extra tools beyond the vision-based built-ins ------------------------
+
+    def tool_guidance(self) -> str:
+        """Keep perception visual first; DOM snapshots are the fallback.
+
+        The policy applies to *reading* the page, not to acting on it. Left to
+        its own judgement the model drifts towards reading the DOM every turn,
+        which makes for a worse agent: it stops looking at the screenshot and so
+        stops noticing state that only exists visually (an overlay covering the
+        control, a spinner, a rendered chart, an element that moved).
+
+        Acting is the opposite case. Once a reliable target is known, a wf-id or
+        selector cannot miss where a coordinate can, so there is no reason to
+        discourage it -- and for a native <select> it is the only thing that
+        works at all.
+        """
+        return (
+            "You are operating a real browser page through screenshots.\n"
+            "\n"
+            "READING THE PAGE. Work from the screenshot by default: it is the "
+            "ground truth for what a user can actually see. Use inspect_dom or "
+            "inspect_accessibility_tree only when the screenshot cannot answer "
+            "the question:\n"
+            "- the text you need is too small, clipped or ambiguous to read "
+            "reliably from the image;\n"
+            "- several controls look alike and you cannot tell which is which;\n"
+            "- an action errored, or you repeated it and the screenshot did not "
+            "change the way you expected, and you need to find out why;\n"
+            "- you need an exact attribute or value, such as the value of an "
+            "<option>.\n"
+            "After one such lookup, go back to reading the screenshot. Do not "
+            "start snapshotting the DOM every turn.\n"
+            "\n"
+            "ACTING ON THE PAGE. Clicking and typing on coordinates is the "
+            "normal way to act. But when you already hold a wf-id from a "
+            "snapshot, or a reliable CSS selector, prefer click_element and "
+            "type_into_element: a coordinate can miss its target, an element "
+            "reference cannot. This is especially true after a coordinate "
+            "action failed with 'Target must resolve to editable element', "
+            "which means it hit a wrapper instead of the input.\n"
+            "\n"
+            "A native <select> dropdown is a special case, not a fallback: its "
+            "options are drawn by the operating system and never appear in a "
+            "screenshot, so clicking it open cannot work. Always use "
+            "select_option, passing the option's value attribute."
+        )
+
+    def extra_functions(self) -> list:
+        """Expose the Session MCP Server's non-vision tools to the model.
+
+        The predefined computer-use functions only offer "look at pixels, click
+        a coordinate". Webfuse also exposes the DOM, the accessibility tree, and
+        element-targeted actuation via wf-ids, which are strictly more reliable
+        than coordinates and are the only way to drive some controls (a native
+        <select> cannot be operated by clicking).
+
+        Defined as closures rather than bound methods so that the generated
+        declarations carry exactly these parameters, with no leading self.
+        """
+
+        def inspect_dom(
+            interactive_only: bool = True, root: str = "body", max_tokens: int = 4000
+        ) -> dict:
+            """Fallback for reading: the DOM as text, with a wf-id per element.
+
+            Read the screenshot first. Use this only when the screenshot cannot
+            answer the question: text too small or clipped to read reliably,
+            controls that look alike, an action that errored or did nothing, or
+            an exact attribute you need such as an <option> value. Then pass a
+            returned wf-id to click_element, type_into_element or select_option
+            to act on that exact element instead of guessing a pixel.
+
+            Args:
+              interactive_only: Return only buttons, inputs, links and similar
+                controls. Keep true when hunting for something to act on; set
+                false when you need surrounding text or structure.
+              root: CSS selector to scope the snapshot to one subtree. Narrow
+                this when the area of interest is known, to cut noise.
+              max_tokens: Upper bound on the size of the returned snapshot.
+                Quality is reduced adaptively to fit.
+            """
+            result = self._tool(
+                "see_domSnapshot",
+                options={
+                    "webfuseIDs": True,
+                    "interactiveOnly": interactive_only,
+                    "root": root,
+                    "quality": 1,
+                    "maxTokens": max_tokens,
+                },
+            )
+            return {"dom": self._text(result)}
+
+        def inspect_accessibility_tree(root: str = "body") -> dict:
+            """Fallback for reading: accessibility tree (roles, names, ARIA).
+
+            Same rule as inspect_dom -- read the screenshot first. Prefer this
+            over inspect_dom when semantics matter more than markup, for example
+            confirming whether a control really is checked, expanded, selected
+            or disabled when the image is ambiguous, or finding an element by
+            its accessible name. Nodes carry wf-ids usable as a target.
+
+            Args:
+              root: CSS selector to scope the tree to one subtree.
+            """
+            result = self._tool(
+                "see_accessibilityTree",
+                options={"webfuseIDs": True, "root": root, "quality": 1},
+            )
+            return {"accessibility_tree": self._text(result)}
+
+        def click_element(target: str) -> dict:
+            """Click an element by wf-id or CSS selector rather than by pixels.
+
+            Prefer this over a coordinate click whenever you already hold a
+            wf-id from a snapshot or a reliable CSS selector: a coordinate can
+            miss its target, an element reference cannot. It is also the
+            recovery step after a coordinate click missed or did nothing.
+
+            Args:
+              target: A wf-id from a snapshot, or a CSS selector.
+            """
+            self._tool("act_click", target=target, options={"waitForTarget": True})
+            state = self.current_state()
+            return {"url": state.url, "screenshot": state.screenshot}
+
+        def type_into_element(
+            target: str, text: str, overwrite: bool = True, press_enter: bool = False
+        ) -> dict:
+            """Type into an element by wf-id or CSS selector rather than pixels.
+
+            Prefer this over a coordinate-based type whenever you already hold a
+            wf-id or a reliable CSS selector. It is the required route after the
+            error "Target must resolve to editable element", which means the
+            coordinate landed on a wrapper rather than the input: take a DOM
+            snapshot and target the inner input's wf-id directly.
+
+            Args:
+              target: A wf-id from a snapshot, or a CSS selector.
+              text: The text to type.
+              overwrite: Replace existing content. Set false to append.
+              press_enter: Press Enter afterwards, e.g. to submit a form.
+            """
+            self._tool(
+                "act_type",
+                target=target,
+                text=text,
+                options={
+                    "overwrite": overwrite,
+                    "followFocus": True,
+                    "waitForTarget": True,
+                },
+            )
+            if press_enter:
+                self._tool("act_keyPress", target=target, key="Enter")
+            state = self.current_state()
+            return {"url": state.url, "screenshot": state.screenshot}
+
+        def select_option(target: str, value: str) -> dict:
+            """Choose an option in a native <select> dropdown.
+
+            Native dropdowns render as an OS-level popup that does not appear in
+            screenshots, so clicking one open and clicking an option does not
+            work. This is the only reliable way to set one. Read the option's
+            value attribute (not its visible label) from inspect_dom first.
+
+            Args:
+              target: The <select> element, as a wf-id or CSS selector.
+              value: The value attribute of the option to choose.
+            """
+            self._tool(
+                "act_select",
+                target=target,
+                value=value,
+                options={"waitForTarget": True},
+            )
+            state = self.current_state()
+            return {"url": state.url, "screenshot": state.screenshot}
+
+        def select_text(target: str, text: str, occurrence: int = 1) -> dict:
+            """Highlight a run of text inside an element.
+
+            Use before copying or replacing text, or to point at a specific
+            phrase. Pass an empty text to clear the current selection.
+
+            Args:
+              target: The container to search, as a wf-id or CSS selector.
+              text: The exact text to highlight.
+              occurrence: Which match to select when the text repeats, 1-based.
+            """
+            self._tool(
+                "act_textSelect",
+                target=target,
+                text=text,
+                options={"occurrence": occurrence, "waitForTarget": True},
+            )
+            state = self.current_state()
+            return {"url": state.url, "screenshot": state.screenshot}
+
+        def read_selected_text() -> dict:
+            """Read the text currently selected on the page.
+
+            Use to confirm what select_text actually highlighted, or to capture
+            a selection that was already present.
+            """
+            return {"selected_text": self._text(self._tool("see_textSelection"))}
+
+        return [
+            inspect_dom,
+            inspect_accessibility_tree,
+            click_element,
+            type_into_element,
+            select_option,
+            select_text,
+            read_selected_text,
+        ]

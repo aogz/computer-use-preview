@@ -13,7 +13,7 @@
 # limitations under the License.
 import abc
 import pydantic
-from typing import Literal
+from typing import Callable, Literal
 
 
 class EnvState(pydantic.BaseModel):
@@ -196,3 +196,37 @@ class Computer(abc.ABC):
     @abc.abstractmethod
     def current_state(self) -> EnvState:
         """Returns the current state of the current webpage."""
+
+    def extra_functions(self) -> list[Callable[..., dict]]:
+        """Environment-specific tools to offer the model alongside the built-ins.
+
+        The predefined computer-use functions are purely vision based: look at a
+        screenshot, act on a coordinate. Some environments can do more than that
+        (read the DOM, target an element by id, drive a native <select>), and
+        those capabilities are worth exposing rather than forcing every
+        interaction through pixels.
+
+        Return plain callables. Their signature and docstring become the tool
+        declaration the model sees, so the docstring is where you tell it when
+        the tool is the right choice. Each must return a JSON-serializable dict;
+        a "screenshot" key holding PNG bytes is pulled out by the agent and
+        attached as an image instead of being serialized, which lets an
+        actuating tool hand back fresh visual state the way built-ins do.
+
+        Defaults to none, so environments without extras need not override it.
+        """
+        return []
+
+    def tool_guidance(self) -> str:
+        """Policy text describing how this environment's tools should be used.
+
+        Docstrings say what a single tool does; they are a poor place to express
+        an ordering between tools, since the model only reads the one it is
+        already considering. This is sent as the system instruction, so it is
+        where cross-tool policy belongs -- which approach to try first, and what
+        counts as a reason to switch.
+
+        Returns an empty string by default, in which case no system instruction
+        is sent at all.
+        """
+        return ""

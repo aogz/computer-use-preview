@@ -332,6 +332,76 @@ class TestWebfuseComputer(unittest.TestCase):
         # Resized from the full frame, not from a sliver above the page.
         self.assertEqual(out.getpixel((50, 5)), (1, 2, 3))
 
+    # -- extra (non-vision) tools -------------------------------------------
+
+    def _extra(self, name):
+        return {fn.__name__: fn for fn in self.computer.extra_functions()}[name]
+
+    def test_extra_functions_exposed(self):
+        names = sorted(fn.__name__ for fn in self.computer.extra_functions())
+        self.assertEqual(
+            names,
+            [
+                "click_element",
+                "inspect_accessibility_tree",
+                "inspect_dom",
+                "read_selected_text",
+                "select_option",
+                "select_text",
+                "type_into_element",
+            ],
+        )
+
+    def test_every_extra_function_is_documented(self):
+        # The docstring IS the instruction the model gets, so an undocumented
+        # tool is an unusable one.
+        for fn in self.computer.extra_functions():
+            self.assertTrue((fn.__doc__ or "").strip(), fn.__name__)
+
+    def test_inspect_dom_requests_webfuse_ids(self):
+        with patch.object(WebfuseComputer, "_text", return_value="<dom/>"):
+            out = self._extra("inspect_dom")(interactive_only=False, root="#main")
+        name, kwargs = (
+            self.computer._tool.call_args.args[0],
+            self.computer._tool.call_args.kwargs,
+        )
+        self.assertEqual(name, "see_domSnapshot")
+        self.assertTrue(kwargs["options"]["webfuseIDs"])
+        self.assertFalse(kwargs["options"]["interactiveOnly"])
+        self.assertEqual(kwargs["options"]["root"], "#main")
+        self.assertEqual(out, {"dom": "<dom/>"})
+
+    def test_click_element_targets_by_id_and_returns_state(self):
+        out = self._extra("click_element")("wf-42")
+        self.computer._tool.assert_called_once_with(
+            "act_click", target="wf-42", options={"waitForTarget": True}
+        )
+        self.assertIn("screenshot", out)
+        self.assertIn("url", out)
+
+    def test_type_into_element_presses_enter_on_the_same_target(self):
+        self._extra("type_into_element")("wf-9", "hi", press_enter=True)
+        calls = self.computer._tool.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["act_type", "act_keyPress"])
+        self.assertEqual(calls[0].kwargs["target"], "wf-9")
+        self.assertEqual(calls[1].kwargs["target"], "wf-9")
+        self.assertEqual(calls[1].kwargs["key"], "Enter")
+
+    def test_select_option_uses_act_select(self):
+        self._extra("select_option")("select#country", "de")
+        self.computer._tool.assert_called_once_with(
+            "act_select",
+            target="select#country",
+            value="de",
+            options={"waitForTarget": True},
+        )
+
+    def test_read_selected_text(self):
+        with patch.object(WebfuseComputer, "_text", return_value="highlighted"):
+            out = self._extra("read_selected_text")()
+        self.assertEqual(out, {"selected_text": "highlighted"})
+        self.assertEqual(self.computer._tool.call_args.args[0], "see_textSelection")
+
     def test_unsupported_drag_is_best_effort(self):
         self.computer.drag_and_drop(1, 2, 3, 4)
         names = [call.args[0] for call in self.computer._tool.call_args_list]
