@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 load_dotenv()  # Load environment variables from .env file
 
 from agent import BrowserAgent
-from computers import BrowserbaseComputer, PlaywrightComputer
+from computers import BrowserbaseComputer, PlaywrightComputer, WebfuseComputer
 
 
 PLAYWRIGHT_SCREEN_SIZE = (1440, 900)
@@ -36,7 +36,7 @@ def main() -> int:
     parser.add_argument(
         "--env",
         type=str,
-        choices=("playwright", "browserbase"),
+        choices=("playwright", "browserbase", "webfuse"),
         default="playwright",
         help="The computer use environment to use.",
     )
@@ -57,6 +57,15 @@ def main() -> int:
         default='gemini-3.5-flash',
         help="Set which main model to use.",
     )
+    parser.add_argument(
+        "--session_id",
+        type=str,
+        default=None,
+        help=(
+            "Webfuse Session ID to control. Overrides WEBFUSE_SESSION_ID. "
+            "Only used with --env=webfuse."
+        ),
+    )
     args = parser.parse_args()
 
     if args.env == "playwright":
@@ -69,6 +78,12 @@ def main() -> int:
         env = BrowserbaseComputer(
             screen_size=PLAYWRIGHT_SCREEN_SIZE,
             initial_url=args.initial_url
+        )
+    elif args.env == "webfuse":
+        env = WebfuseComputer(
+            screen_size=PLAYWRIGHT_SCREEN_SIZE,
+            initial_url=args.initial_url,
+            session_id=args.session_id,
         )
     else:
         raise ValueError("Unknown environment: ", args.env)

@@ -104,6 +104,7 @@ You can specify a particular environment with the ```--env <environment>``` flag
 
 - `playwright`: Runs the browser locally using Playwright.
 - `browserbase`: Connects to a Browserbase instance.
+- `webfuse`: Drives a live [Webfuse](https://webfuse.com) Session through its Session MCP Server.
 
 **Local Playwright**
 
@@ -127,6 +128,35 @@ Runs the agent using Browserbase as the browser backend. Ensure the proper Brows
 python main.py --query="Go to Google and type 'Hello World' into the search bar" --env="browserbase"
 ```
 
+**Webfuse**
+
+Runs the agent against a live Webfuse Session via the [Session MCP Server](https://webfuse.com/docs/docs/5-automation/7-session-mcp-server), which exposes Webfuse's vision-based Automation API (coordinate clicks/typing + screenshots). Unlike Browserbase, Webfuse is not a CDP endpoint, so this environment talks to the Automation API over MCP rather than through Playwright.
+
+Prerequisites (one-time, in Webfuse Studio): create a Space, install the **Automation** app on it, and generate a **Space Automation API key** (prefixed `ak_`).
+
+The reliable path is to open a Session in your browser and pass its ID:
+
+```bash
+python main.py --query="Go to Google and type 'Hello World' into the search bar" --env="webfuse"
+```
+
+Set `WEBFUSE_AUTOMATION_KEY` and `WEBFUSE_SESSION_ID` (the path segment after the hostname in the session URL). The session ID can also be passed on the command line with `--session_id`, which overrides the environment variable. If your domain is not `webfuse.com`, also set `WEBFUSE_MCP_URL` (e.g. `https://session-mcp.<your-domain>/mcp`).
+
+Alternatively, let the provider start/stop a session for you by setting `WEBFUSE_REST_API_KEY` + `WEBFUSE_SPACE_SLUG` (and `WEBFUSE_SPACE_ID` so it can be ended) instead of `WEBFUSE_SESSION_ID`.
+
+> Note: the Session MCP Server executes on the active tab's owner, and does not expose press-and-hold primitives, so `drag_and_drop` and `mouse_down`/`mouse_up`/`key_down`/`key_up` are best-effort only.
+
+*Dynamic screen size (required):* a Webfuse session's viewport is dynamic, but the Session MCP Server has no built-in tool to report it. The provider ships a small Webfuse Extension (`computers/webfuse/screen_size_extension/`) that registers a custom `get_screen_size` MCP tool; the provider calls it right after connecting, and again whenever the snapshot dimensions change. **Install the extension in your Space** (Session Editor → Extensions → GitHub/upload).
+
+This matters for correctness, not just convenience. A raw `see_guiSnapshot` differs from the coordinate space of an `[x,y]` target in two ways:
+
+- **Scale** — snapshots are in *device* pixels, targets in *CSS* pixels, differing by the session's `devicePixelRatio`.
+- **Origin** — the snapshot also captures the Webfuse session UI topbar, which sits *above* the page's origin, so page `y=0` is not the top of the image.
+
+Measured on a real session: a 1815x975 viewport with a 40 CSS px topbar snapshots at 2268x1268 (dpr 1.25). Using that frame directly puts every click 1.25× too far out and ~50px too low. The provider derives both corrections from the reported viewport, then crops the chrome and downscales to CSS pixels, so the space the model normalizes against is exactly the space Webfuse actuates in. Cropping also keeps the model from trying to click Webfuse's own UI, which the Automation API cannot address.
+
+Without the extension neither correction can be derived, the provider falls back to raw snapshot dimensions, and clicks land off target on any session with a topbar or dpr ≠ 1. A warning is printed when that fallback is active.
+
 **Available Models:**
 
 You can choose the model to use by specifying the ```--model <model name>``` flag. Available options on Gemini Developer API and Vertex AI Client:
@@ -144,10 +174,11 @@ The `main.py` script is the command-line interface (CLI) for running the browser
 | Argument | Description | Required | Default | Supported Environment(s) |
 |-|-|-|-|-|
 | `--query` | The natural language query for the browser agent to execute. | Yes | N/A | All |
-| `--env` | The computer use environment to use. Must be one of the following: `playwright`, or `browserbase` | No | N/A | All |
+| `--env` | The computer use environment to use. Must be one of the following: `playwright`, `browserbase`, or `webfuse` | No | N/A | All |
 | `--initial_url` | The initial URL to load when the browser starts. | No | https://www.google.com | All |
 | `--highlight_mouse` | If specified, the agent will attempt to highlight the mouse cursor's position in the screenshots. This is useful for visual debugging. | No | False (not highlighted) | `playwright` |
 | `--model` | The model to use. See the "Available Models" section for more information. | No | `gemini-3.5-flash` | All |
+| `--session_id` | The Webfuse Session ID to control. Overrides the `WEBFUSE_SESSION_ID` environment variable. | No | N/A | `webfuse` |
 
 ### Environment Variables
 
@@ -156,6 +187,13 @@ The `main.py` script is the command-line interface (CLI) for running the browser
 | GEMINI_API_KEY | Your API key for the Gemini model. | Yes |
 | BROWSERBASE_API_KEY | Your API key for Browserbase. | Yes (when using the browserbase environment) |
 | BROWSERBASE_PROJECT_ID | Your Project ID for Browserbase. | Yes (when using the browserbase environment) |
+| WEBFUSE_AUTOMATION_KEY | Space Automation API key (`ak_`) used as the Session MCP Server bearer token. | Yes (when using the webfuse environment) |
+| WEBFUSE_MCP_URL | Session MCP Server endpoint. | No (defaults to `https://session-mcp.webfuse.com/mcp`) |
+| WEBFUSE_SESSION_ID | ID of an existing running session to control. If set, no session is created or ended for you. | Yes, unless creating a session via the REST variables below |
+| WEBFUSE_REST_API_KEY | REST/Company key (`rk_`/`ck_`) used to start/end a session. | Only when auto-creating a session |
+| WEBFUSE_SPACE_SLUG | Space slug used to start a session. | Only when auto-creating a session |
+| WEBFUSE_SPACE_ID | Numeric Space ID, needed to end an auto-created session. | No (session is left running if unset) |
+| WEBFUSE_API_BASE | Base URL of your Webfuse deployment for REST calls. | No (defaults to `https://webfuse.com`) |
 
 ## Known Issues
 
